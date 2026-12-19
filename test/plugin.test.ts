@@ -35,16 +35,33 @@ function setup(overrides: Record<string, () => unknown> = {}) {
 
 afterEach(() => plugin.unload());
 
-test("lists both tools and shows installed providers for spawning", async () => {
+test("lists all tools and shows installed providers for spawning", async () => {
   setup();
   const spec = await tools.getTool(agent, "subagent");
   expect(spec).toMatchObject({ provider: "windline-subagent", idempotency: "non_idempotent" });
   expect(spec?.description).toContain(model.provider);
   expect(await tools.listTools(agent, { prefix: "sub" })).toEqual([spec!]);
-  expect((await tools.listTools(agent)).map(t => t.name)).toEqual(["subagent", "message_subagent"]);
+  expect((await tools.listTools(agent)).map(t => t.name)).toEqual([
+    "subagent", "message_subagent", "list_subagents", "read_subagent",
+  ]);
+  for (const name of ["list_subagents", "read_subagent"]) {
+    expect(await tools.getTool(agent, name)).toMatchObject({ idempotency: "read_only" });
+  }
   expect(await tools.getTool(agent, "message_subagent")).toMatchObject({ idempotency: "non_idempotent" });
   expect(await tools.listTools(agent, { names: ["other"] })).toEqual([]);
   expect(await tools.getTool(agent, "other")).toBeNull();
+});
+
+test("inspection rejects forged parents, conflicting page directions and unbounded limits", async () => {
+  const calls = setup();
+  for (const input of [{ limit: 101 }, { parentSessionId: "other" }, { parentRunId: "other" }]) {
+    expect((await tools.invokeTool(agent, { ...request, name: "list_subagents", input })).errorCode).toBe("TOOL_INVALID_INPUT");
+  }
+  for (const input of [{}, { sessionId: " " }, { sessionId: "child", beforeSeq: 3, afterSeq: 0 },
+    { sessionId: "child", includeReverted: true }, { sessionId: "child", limit: 0 }]) {
+    expect((await tools.invokeTool(agent, { ...request, name: "read_subagent", input })).errorCode).toBe("TOOL_INVALID_INPUT");
+  }
+  expect(calls).toEqual([]);
 });
 
 test("messages the existing session and registers the new run for completion", async () => {

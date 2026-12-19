@@ -23,6 +23,8 @@ test.each(["busy", "idle", "stop"])("subagent completion with parent state %s", 
   const input = { ...selection, prompt: "Check the parser.", title: "Parser review" };
   const spawned = Promise.withResolvers<ToolResult>();
   const started = Promise.withResolvers<InferenceRunRequest>();
+  const listed = Promise.withResolvers<ToolResult>();
+  const history = Promise.withResolvers<ToolResult>();
   const finishChild = Promise.withResolvers<void>();
   const parentEnded = Promise.withResolvers<string>();
   const resumed = Promise.withResolvers<InferenceRunRequest>();
@@ -51,6 +53,7 @@ test.each(["busy", "idle", "stop"])("subagent completion with parent state %s", 
           resumed.resolve(request);
           if (mode === "busy") {
             const sessionId = (await started.promise).handoff!.sessionId;
+            history.resolve(await options!.tools!.call("read", "read_subagent", { sessionId }, options!.signal!));
             followup.resolve(await options!.tools!.call("call-2", "message_subagent", { sessionId, message }, options!.signal!));
           }
           return { reason: "stop", text: "Received." };
@@ -58,6 +61,10 @@ test.each(["busy", "idle", "stop"])("subagent completion with parent state %s", 
         const tools = options?.tools;
         if (!tools?.list().some(t => t.name === "subagent")) throw new Error("Missing subagent tool");
         spawned.resolve(await tools.call("call-1", "subagent", input, options!.signal!));
+        if (mode === "busy") {
+          await started.promise;
+          listed.resolve(await tools.call("list", "list_subagents", {}, options!.signal!));
+        }
         if (mode !== "idle") {
           await new Promise<void>(resolve => {
             if (options!.signal!.aborted) resolve();
@@ -127,6 +134,15 @@ test.each(["busy", "idle", "stop"])("subagent completion with parent state %s", 
     expect(request).toMatchObject({ runId, model: "worker", fast: true, effort: "high", handoff: { sessionId } });
     expect(JSON.stringify(request.handoff)).toContain(input.prompt);
     expect(JSON.stringify(request.handoff)).not.toContain("Parent only");
+    if (mode === "busy") {
+      const list = await listed.promise;
+      expect(list.isError).toBeUndefined();
+      const part = list.content[0];
+      if (part?.type !== "text") throw new Error("Missing child list");
+      expect(JSON.parse(part.text).subagents).toMatchObject([{
+        sessionId, title: input.title, model: selection, status: "running", activeRunId: runId,
+      }]);
+    }
     if (mode === "stop") {
       await call("interruptSession", parent.id, { delegation });
       expect(parentTurns).toBe(1);
@@ -147,6 +163,17 @@ test.each(["busy", "idle", "stop"])("subagent completion with parent state %s", 
     expect(text).toContain(mode === "idle" ? "Worker unavailable" : "Parser review complete.");
     expect(text).not.toContain("Private reasoning");
     if (mode === "busy") {
+      const read = await history.promise;
+      expect(read.isError).toBeUndefined();
+      const part = read.content[0];
+      if (part?.type !== "text") throw new Error("Missing child transcript");
+      expect(JSON.parse(part.text)).toMatchObject({
+        sessionId, status: "completed", messages: [
+          { role: "user", parts: [{ type: "text", text: input.prompt }] },
+          { role: "assistant", parts: [{ type: "text", text: "Parser review complete." }] },
+        ],
+      });
+      expect(part.text).not.toContain("Private reasoning");
       const sent = await followup.promise;
       expect(sent.isError).toBeUndefined();
       const receipt = sent.content[0];

@@ -34,7 +34,7 @@ const messageSpec: ToolSpec = {
   inputSchema: {
     type: "object",
     properties: {
-      sessionId: { ...nonBlank, description: "Child sessionId returned by subagent." },
+      sessionId: { ...nonBlank, description: "Child sessionId returned by subagent or list_subagents." },
       message: { ...nonBlank, description: "Follow-up message for the child." },
       delivery: {
         type: "string", enum: ["queue", "interrupt"],
@@ -46,12 +46,48 @@ const messageSpec: ToolSpec = {
   },
 };
 
+const limit = { type: "integer", minimum: 1, maximum: 100 };
+const listSpec: ToolSpec = {
+  name: "list_subagents",
+  provider: "windline-subagent",
+  description: "List this session's subagents, newest first, with live status, session IDs, model and latest run. Pass nextCursor back as cursor for more.",
+  idempotency: "read_only",
+  inputSchema: {
+    type: "object",
+    properties: { cursor: nonBlank, limit: { ...limit, description: "Number of sessions (default 25)." } },
+    additionalProperties: false,
+  },
+};
+
+const readSpec: ToolSpec = {
+  name: "read_subagent",
+  provider: "windline-subagent",
+  description: "Read a child session's status and saved conversation, including tool calls and results. Defaults to the latest messages in chronological order. Use nextBeforeSeq as beforeSeq for older messages, or afterSeq for new messages.",
+  idempotency: "read_only",
+  inputSchema: {
+    type: "object",
+    properties: {
+      sessionId: { ...nonBlank, description: "Child sessionId returned by subagent or list_subagents." },
+      limit: { ...limit, description: "Number of messages (default 20)." },
+      beforeSeq: { type: "integer", minimum: 1, description: "Read messages before this sequence number." },
+      afterSeq: { type: "integer", minimum: 0, description: "Read messages after this sequence number. Use 0 to start at the beginning." },
+    },
+    required: ["sessionId"],
+    not: { required: ["beforeSeq", "afterSeq"] },
+    additionalProperties: false,
+  },
+};
+
 type SpawnInput = { prompt: string; title?: string } & Partial<ModelRef>;
 type MessageInput = { sessionId: string; message: string; delivery?: DeliveryMode };
+type ListInput = { limit?: number; cursor?: string };
+type ReadInput = { sessionId: string; limit?: number; beforeSeq?: number; afterSeq?: number };
 const ajv = new Ajv();
 export const catalog = [
   { spec: spawnSpec, validate: ajv.compile<SpawnInput>(spawnSpec.inputSchema) },
   { spec: messageSpec, validate: ajv.compile<MessageInput>(messageSpec.inputSchema) },
+  { spec: listSpec, validate: ajv.compile<ListInput>(listSpec.inputSchema) },
+  { spec: readSpec, validate: ajv.compile<ReadInput>(readSpec.inputSchema) },
 ];
 
 export function failure(errorCode: ToolErrorCode, text: string, cancelled = false): ToolResult {
@@ -59,7 +95,7 @@ export function failure(errorCode: ToolErrorCode, text: string, cancelled = fals
 }
 
 export async function execute(
-  ctx: PluginContext, request: ToolInvocationRequest, input: SpawnInput | MessageInput, signal: AbortSignal,
+  ctx: PluginContext, request: ToolInvocationRequest, input: SpawnInput | MessageInput | ListInput | ReadInput, signal: AbortSignal,
 ): Promise<ToolResult & { backgroundJobId?: string }> {
   const { sessionId: parentSessionId, projectId, runId: parentRunId, untrusted } = request;
   if (!parentSessionId || !projectId || !parentRunId) {
@@ -82,7 +118,13 @@ export async function execute(
         content: [{ type: "text" as const, text: JSON.stringify({ sessionId, runId, queued }) }],
       };
     }
-    if ("sessionId" in input) return await send(input.sessionId, input.message, input.delivery ?? "queue");
+    if ("message" in input) return await send(input.sessionId, input.message, input.delivery ?? "queue");
+    if (!("prompt" in input)) {
+      const method = "sessionId" in input ? "readSubagent" : "listSubagents";
+      const page = await agent.call(method, { ...input, parentSessionId, parentRunId });
+      signal.throwIfAborted();
+      return { content: [{ type: "text", text: JSON.stringify(page) }] };
+    }
 
     const { prompt, title, provider, model, effort, fast } = input;
     let selection: ModelRef | undefined;
