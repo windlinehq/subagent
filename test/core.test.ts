@@ -7,7 +7,7 @@ import type {
   AgentScope, InferenceRunRequest, InferenceScopeProvider, PluginContext, PluginDefinition, ToolResult,
 } from "@windline/sdk";
 
-test("a tool call in a real Agent turn starts a fresh child under that turn", async () => {
+test.each(["busy", "idle", "stop"])("subagent completion with parent state %s", async mode => {
   await using tmp = await mkdtempDisposable(join(tmpdir(), "windline-subagent-"));
   const home = tmp.path;
   const plugins = join(home, "plugins");
@@ -23,6 +23,10 @@ test("a tool call in a real Agent turn starts a fresh child under that turn", as
   const input = { ...selection, prompt: "Check the parser.", title: "Parser review" };
   const spawned = Promise.withResolvers<ToolResult>();
   const started = Promise.withResolvers<InferenceRunRequest>();
+  const finishChild = Promise.withResolvers<void>();
+  const parentEnded = Promise.withResolvers<string>();
+  const resumed = Promise.withResolvers<InferenceRunRequest>();
+  let parentTurns = 0;
   const inference: InferenceScopeProvider = {
     getCapabilities: () => ({
       provider: "fixture", label: "Fixture", supportsTools: true, supportsStreaming: true,
@@ -35,11 +39,26 @@ test("a tool call in a real Agent turn starts a fresh child under that turn", as
     })),
     async run(_, request, options) {
       if (request.model === "parent") {
+        if (++parentTurns > 1) {
+          resumed.resolve(request);
+          return { reason: "stop", text: "Received." };
+        }
         const tools = options?.tools;
         if (!tools?.list().some(t => t.name === "subagent")) throw new Error("Missing subagent tool");
         spawned.resolve(await tools.call("call-1", "subagent", input, options!.signal!));
+        if (mode !== "idle") {
+          await new Promise<void>(resolve => {
+            if (options!.signal!.aborted) resolve();
+            else options!.signal!.addEventListener("abort", () => resolve(), { once: true });
+          });
+          return { reason: "cancelled", text: "" };
+        }
       } else {
         started.resolve(request);
+        options?.signal?.addEventListener("abort", () => finishChild.resolve(), { once: true });
+        await finishChild.promise;
+        if (mode === "idle") throw new Error("Worker unavailable");
+        return { reason: "stop", reasoning: "Private reasoning", text: "Parser review complete." };
       }
       return { reason: "stop", text: "done" };
     },
@@ -74,10 +93,13 @@ test("a tool call in a real Agent turn starts a fresh child under that turn", as
     const turn = await call("sendMessage", {
       sessionId: parent.id, parts: [{ type: "text", text: "Parent only" }], delegation,
     }, { onDelta(delta) {
-      if (delta.type === "finish" && delta.outcome !== "completed") spawned.reject(new Error(JSON.stringify(delta)));
+      if (delta.type === "finish") {
+        parentEnded.resolve(delta.outcome);
+        if (delta.outcome !== "completed") spawned.reject(new Error(JSON.stringify(delta)));
+      }
     } });
     const result = await spawned.promise;
-    expect(result).toEqual({ content: [{ type: "text", text: expect.any(String) }] });
+    expect(result.isError).toBeUndefined();
     const part = result.content[0];
     if (part?.type !== "text") throw new Error("Expected a text result");
     const { sessionId, runId } = JSON.parse(part.text);
@@ -90,7 +112,28 @@ test("a tool call in a real Agent turn starts a fresh child under that turn", as
     expect(request).toMatchObject({ runId, model: "worker", fast: true, effort: "high", handoff: { sessionId } });
     expect(JSON.stringify(request.handoff)).toContain(input.prompt);
     expect(JSON.stringify(request.handoff)).not.toContain("Parent only");
+    if (mode === "stop") {
+      await call("interruptSession", parent.id, { delegation });
+      expect(parentTurns).toBe(1);
+      expect((await call("getSessionState", parent.id, { delegation })).queuedInputs).toEqual([]);
+      return;
+    }
+    if (mode === "idle") expect(await parentEnded.promise).toBe("completed");
+    finishChild.resolve();
+    if (mode === "busy") expect(await parentEnded.promise).toBe("cancelled");
+    const next = await resumed.promise;
+    expect(next.handoff?.sessionId).toBe(parent.id);
+    expect(next.runId).not.toBe(turn.runId);
+    const notice = next.handoff?.entries.at(-1);
+    expect(notice).toMatchObject({ role: "user", untrusted: true });
+    const text = JSON.stringify(notice?.parts);
+    expect(text).toContain(sessionId);
+    expect(text).toContain(runId);
+    expect(text).toContain(mode === "idle" ? "Worker unavailable" : "Parser review complete.");
+    expect(text).not.toContain("Private reasoning");
+    expect(parentTurns).toBe(2);
   } finally {
+    finishChild.resolve();
     await core.stop();
   }
 });

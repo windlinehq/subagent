@@ -1,6 +1,8 @@
 # @windline/subagent
 
-`windline-subagent` provides one `tools@1` tool named `subagent`. It starts a fresh child session in the calling session's project and returns `sessionId`, `runId` and `queued` as JSON. The child runs independently. Its reply stays in the child session.
+`windline-subagent` provides one `tools@1` tool named `subagent`. It starts a fresh child session in the calling session's project and immediately returns `sessionId`, `runId` and `queued` as JSON.
+
+When the child's initial run finishes, Agent sends its final text or failure details to the parent as an untrusted internal message. A busy parent stops its current turn and starts a new one with that message. An idle parent wakes up automatically. Cancelled runs and later conversations in the child session leave the parent alone.
 
 Only `prompt` is required. Give the child enough context to work without the parent transcript. For example, to choose a model explicitly, use a provider and model ID from your Windline installation.
 
@@ -21,7 +23,7 @@ Agent supplies the parent session, active run and project. The child has the sam
 
 ## Install
 
-Use a Windline home with Agent and an inference provider configured. Agent's `SessionCreate` event schema must accept `parentRunId`. From this directory with a sibling Core checkout, install the plugin and create its service account once.
+Use a Windline home with an inference provider and a version of Agent that supports child run completion via `backgroundJobId`. From this directory with a sibling Core checkout, install the plugin and create its service account once.
 
 ```sh
 export WINDLINE_HOME="${WINDLINE_HOME:?Set WINDLINE_HOME to the intended home}"

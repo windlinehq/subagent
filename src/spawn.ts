@@ -8,7 +8,7 @@ const nonBlank = { type: "string", pattern: "\\S" };
 export const spec: ToolSpec = {
   name: "subagent",
   provider: "windline-subagent",
-  description: "Start a fresh child session in this project. Give it a self-contained prompt. Returns session and run IDs immediately. Omit model settings to use the project or Agent default.",
+  description: "Start a fresh child session in this project. Give it a self-contained prompt. Returns session and run IDs immediately. Its final answer or failure will interrupt this session automatically. Omit model settings to use the project or Agent default.",
   idempotency: "non_idempotent",
   inputSchema: {
     type: "object",
@@ -35,7 +35,7 @@ export function failure(errorCode: ToolErrorCode, text: string, cancelled = fals
 
 export async function spawn(
   ctx: PluginContext, request: ToolInvocationRequest, input: Input, signal: AbortSignal,
-): Promise<ToolResult> {
+): Promise<ToolResult & { backgroundJobId?: string }> {
   const { sessionId: parentSessionId, projectId, runId: parentRunId, untrusted } = request;
   if (!parentSessionId || !projectId || !parentRunId) {
     return failure("TOOL_INVALID_INPUT", "An active parent session, project and run are required.");
@@ -79,7 +79,10 @@ export async function spawn(
     const { runId, queued } = await call("sendMessage", {
       sessionId: childId, parentRunId, parts: [{ type: "text", text: prompt }], untrusted,
     });
-    return { content: [{ type: "text", text: JSON.stringify({ sessionId: childId, runId, queued }) }] };
+    return {
+      backgroundJobId: runId,
+      content: [{ type: "text", text: JSON.stringify({ sessionId: childId, runId, queued }) }],
+    };
   } catch (error) {
     const prefix = childId ? `Created session ${childId}, but could not start its turn. ` : "";
     if (signal.aborted) {
