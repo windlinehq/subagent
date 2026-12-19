@@ -26,6 +26,9 @@ test.each(["busy", "idle", "stop"])("subagent completion with parent state %s", 
   const finishChild = Promise.withResolvers<void>();
   const parentEnded = Promise.withResolvers<string>();
   const resumed = Promise.withResolvers<InferenceRunRequest>();
+  const followup = Promise.withResolvers<ToolResult>();
+  const replied = Promise.withResolvers<InferenceRunRequest>();
+  const message = "Which parser cases need tests?";
   let parentTurns = 0;
   const inference: InferenceScopeProvider = {
     getCapabilities: () => ({
@@ -39,8 +42,17 @@ test.each(["busy", "idle", "stop"])("subagent completion with parent state %s", 
     })),
     async run(_, request, options) {
       if (request.model === "parent") {
-        if (++parentTurns > 1) {
+        parentTurns++;
+        if (parentTurns === 3) {
+          replied.resolve(request);
+          return { reason: "stop", text: "Thanks." };
+        }
+        if (parentTurns === 2) {
           resumed.resolve(request);
+          if (mode === "busy") {
+            const sessionId = (await started.promise).handoff!.sessionId;
+            followup.resolve(await options!.tools!.call("call-2", "message_subagent", { sessionId, message }, options!.signal!));
+          }
           return { reason: "stop", text: "Received." };
         }
         const tools = options?.tools;
@@ -54,6 +66,9 @@ test.each(["busy", "idle", "stop"])("subagent completion with parent state %s", 
           return { reason: "cancelled", text: "" };
         }
       } else {
+        if (JSON.stringify(request.handoff?.entries.at(-1)).includes(message)) {
+          return { reason: "stop", text: "Test trailing commas." };
+        }
         started.resolve(request);
         options?.signal?.addEventListener("abort", () => finishChild.resolve(), { once: true });
         await finishChild.promise;
@@ -131,7 +146,23 @@ test.each(["busy", "idle", "stop"])("subagent completion with parent state %s", 
     expect(text).toContain(runId);
     expect(text).toContain(mode === "idle" ? "Worker unavailable" : "Parser review complete.");
     expect(text).not.toContain("Private reasoning");
-    expect(parentTurns).toBe(2);
+    if (mode === "busy") {
+      const sent = await followup.promise;
+      expect(sent.isError).toBeUndefined();
+      const receipt = sent.content[0];
+      if (receipt?.type !== "text") throw new Error("Expected a follow-up receipt");
+      const second = JSON.parse(receipt.text);
+      expect(second.sessionId).toBe(sessionId);
+      expect(second.runId).not.toBe(runId);
+      const reply = await replied.promise;
+      expect(reply.handoff?.sessionId).toBe(parent.id);
+      const answer = JSON.stringify(reply.handoff?.entries.at(-1)?.parts);
+      expect(answer).toContain(second.runId);
+      expect(answer).toContain("Test trailing commas.");
+      expect(parentTurns).toBe(3);
+    } else {
+      expect(parentTurns).toBe(2);
+    }
   } finally {
     finishChild.resolve();
     await core.stop();

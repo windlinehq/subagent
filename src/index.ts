@@ -1,6 +1,6 @@
 import { TOOLS_EDITABLE_FIELDS } from "@windline/sdk";
-import type { PluginContext, PluginDefinition, ToolRunRecord, ToolsScopeProvider } from "@windline/sdk";
-import { failure, spawn, spec, validate } from "./spawn";
+import type { PluginContext, PluginDefinition, ToolRunRecord, ToolSpec, ToolsScopeProvider } from "@windline/sdk";
+import { catalog, execute, failure } from "./tools";
 
 let ctx: PluginContext;
 const runs = new Map<string, ToolRunRecord>();
@@ -11,8 +11,9 @@ function allowed(caller: string, run: ToolRunRecord, permission: string) {
   return caller === run.caller || ctx.permissions.check({ principal: caller, permission }).allowed;
 }
 
-function describe() {
+function describe(spec: ToolSpec) {
   const tool = structuredClone(spec);
+  if (tool.name !== "subagent") return tool;
   const providers = ctx.scopes.providers("inference@1");
   if (providers.length) tool.description += ` Installed providers: ${providers.join(", ")}.`;
   return tool;
@@ -20,28 +21,33 @@ function describe() {
 
 const tools: ToolsScopeProvider = {
   listTools(_, filter) {
-    if (filter?.prefix && !spec.name.startsWith(filter.prefix)) return [];
-    if (filter?.names && !filter.names.includes(spec.name)) return [];
     if (filter?.tags?.length) return [];
-    return [describe()];
+    return catalog.filter(({ spec }) =>
+      (!filter?.prefix || spec.name.startsWith(filter.prefix)) &&
+      (!filter?.names || filter.names.includes(spec.name))
+    ).map(({ spec }) => describe(spec));
   },
-  getTool: (_, name) => name === spec.name ? describe() : null,
+  getTool(_, name) {
+    const tool = catalog.find(t => t.spec.name === name);
+    return tool ? describe(tool.spec) : null;
+  },
 
   async invokeTool({ caller }, request) {
     // Only Agent can attest to the session, project and active run.
     const agent = ctx.scopes.providers("agent@1")[0];
     if (!agent || caller !== `plugin:${agent}` || request?.delegation !== undefined) {
-      return failure("TOOL_PERMISSION_DENIED", "Only Agent can spawn a child session.");
+      return failure("TOOL_PERMISSION_DENIED", "Only Agent can call subagent tools.");
     }
     if (!request || typeof request.callId !== "string" || !request.callId.trim()) {
       return failure("TOOL_INVALID_INPUT", "Missing call ID.");
     }
     const { callId, name, input, sessionId, runId, ownerUserId, timeoutMs } = request;
-    if (name !== spec.name) return failure("TOOL_NOT_FOUND", "Unknown tool.");
+    const tool = catalog.find(t => t.spec.name === name);
+    if (!tool) return failure("TOOL_NOT_FOUND", "Unknown tool.");
     if (runs.has(callId)) return failure("TOOL_INVALID_INPUT", "Call ID already used.");
-    if (!validate(input)) {
-      const error = validate.errors?.[0];
-      return failure("TOOL_INVALID_INPUT", `Invalid subagent input${error?.instancePath}: ${error?.message}.`);
+    if (!tool.validate(input)) {
+      const error = tool.validate.errors?.[0];
+      return failure("TOOL_INVALID_INPUT", `Invalid ${name} input${error?.instancePath}: ${error?.message}.`);
     }
     if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647)) {
       return failure("TOOL_INVALID_INPUT", "Invalid timeout.");
@@ -60,7 +66,7 @@ const tools: ToolsScopeProvider = {
     };
     runs.set(callId, run);
     active.set(callId, controller);
-    const result = await spawn(ctx, request, input, signal);
+    const result = await execute(ctx, request, input, signal);
     if (active.get(callId) !== controller) return result; // Unloaded during the call.
     active.delete(callId);
     run.result = structuredClone(result);

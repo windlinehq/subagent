@@ -1,8 +1,10 @@
 # @windline/subagent
 
-`windline-subagent` provides one `tools@1` tool named `subagent`. It starts a fresh child session in the calling session's project and immediately returns `sessionId`, `runId` and `queued` as JSON.
+`windline-subagent` provides two `tools@1` tools. Use `subagent` to start a child session in the current project and `message_subagent` to continue the conversation. Both immediately return `sessionId`, `runId` and `queued` as JSON.
 
-When the child's initial run finishes, Agent sends its final text or failure details to the parent as an untrusted internal message. A busy parent stops its current turn and starts a new one with that message. An idle parent wakes up automatically. Cancelled runs and later conversations in the child session leave the parent alone.
+When either tool's run finishes, Agent sends the child's final text or failure details to the parent as an untrusted internal message. A busy parent stops its current turn and starts a new one with that message. An idle parent wakes up automatically. Cancelled runs and messages sent directly by the user in the child session leave the parent alone.
+
+## Start a child
 
 Only `prompt` is required. Give the child enough context to work without the parent transcript. For example, to choose a model explicitly, use a provider and model ID from your Windline installation.
 
@@ -21,9 +23,22 @@ Supply `provider` and `model` together. With neither, Agent uses the project def
 
 Agent supplies the parent session, active run and project. The child has the same owner and starts with manual approvals. If Agent creates the child but rejects its first message, the error includes the child ID so you can find it before retrying.
 
+## Message a child
+
+Pass the returned `sessionId` to `message_subagent`. The child keeps its history and model. You can send a follow-up while it works or after it replies.
+
+```json
+{
+  "sessionId": "<child session ID>",
+  "message": "Add tests for the two cases you found."
+}
+```
+
+By default, the message queues behind ongoing work. Set `"delivery": "interrupt"` to stop the current child turn and start the new one immediately. Only the parent can use this tool to message its own active subagents in the same project.
+
 ## Install
 
-Use a Windline home with an inference provider and a version of Agent that supports child run completion via `backgroundJobId`. From this directory with a sibling Core checkout, install the plugin and create its service account once.
+Use a Windline home with an inference provider and a version of Agent that tracks the sending parent run for each child message. From this directory with a sibling Core checkout, install the plugin and create its service account once.
 
 ```sh
 export WINDLINE_HOME="${WINDLINE_HOME:?Set WINDLINE_HOME to the intended home}"
@@ -34,7 +49,7 @@ bun ../core/bin/windline.ts permission grant windline-subagent-service \
   agent.subagents.spawn inference.models.read inference.run
 ```
 
-Agent checks the service account for permission to spawn, read the model catalog and run child inference. If you enable harness-native tools, review whether the account also needs `inference.native_tools.use`. If Agent uses an `exposedTools` allowlist, include `windline-subagent/subagent`. Restart Windline to load the plugin.
+Agent checks the service account for permission to spawn, read the model catalog and run child inference. If you enable harness-native tools, review whether the account also needs `inference.native_tools.use`. If Agent uses an `exposedTools` allowlist, include `windline-subagent/subagent` and `windline-subagent/message_subagent`. Restart Windline to load the plugin.
 
 ## Development
 

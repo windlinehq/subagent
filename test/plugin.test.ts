@@ -35,14 +35,41 @@ function setup(overrides: Record<string, () => unknown> = {}) {
 
 afterEach(() => plugin.unload());
 
-test("lists one non-idempotent tool and the installed providers", async () => {
+test("lists both tools and shows installed providers for spawning", async () => {
   setup();
   const spec = await tools.getTool(agent, "subagent");
   expect(spec).toMatchObject({ provider: "windline-subagent", idempotency: "non_idempotent" });
   expect(spec?.description).toContain(model.provider);
   expect(await tools.listTools(agent, { prefix: "sub" })).toEqual([spec!]);
+  expect((await tools.listTools(agent)).map(t => t.name)).toEqual(["subagent", "message_subagent"]);
+  expect(await tools.getTool(agent, "message_subagent")).toMatchObject({ idempotency: "non_idempotent" });
   expect(await tools.listTools(agent, { names: ["other"] })).toEqual([]);
   expect(await tools.getTool(agent, "other")).toBeNull();
+});
+
+test("messages the existing session and registers the new run for completion", async () => {
+  const calls = setup();
+  const input = { sessionId: "child", message: "Check this too" };
+  const followup = { ...request, name: "message_subagent", input, untrusted: true };
+  const result = await tools.invokeTool(agent, followup);
+  expect(result).toMatchObject({ backgroundJobId: "child-turn" });
+  await tools.invokeTool(agent, { ...followup, callId: "redirect", input: { ...input, delivery: "interrupt" } });
+  expect(calls).toEqual(["queue", "interrupt"].map(delivery => ["sendMessage", {
+    sessionId: "child", parentRunId: "turn", untrusted: true, delivery, parts: [{ type: "text", text: input.message }],
+  }]));
+});
+
+test("rejects blank, malformed and forged follow-ups before contacting Agent", async () => {
+  const calls = setup();
+  const valid = { sessionId: "child", message: "Continue" };
+  for (const input of [
+    { message: "x" }, { ...valid, message: " " }, { ...valid, sessionId: "" },
+    { ...valid, parentRunId: "other" }, { ...valid, delivery: "invalid" }, { ...valid, model: "worker" },
+  ]) {
+    const result = await tools.invokeTool(agent, { ...request, name: "message_subagent", input });
+    expect(result.errorCode).toBe("TOOL_INVALID_INPUT");
+  }
+  expect(calls).toEqual([]);
 });
 
 test("uses project defaults and preserves untrusted input without forwarding user credentials", async () => {
