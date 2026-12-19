@@ -7,7 +7,7 @@ import type {
   AgentScope, InferenceRunRequest, InferenceScopeProvider, PluginContext, PluginDefinition, ToolResult,
 } from "@windline/sdk";
 
-test.each(["busy", "idle", "stop"])("subagent completion with parent state %s", async mode => {
+test.each(["busy", "idle", "stop", "child-stop"])("subagent lifecycle %s", async mode => {
   await using tmp = await mkdtempDisposable(join(tmpdir(), "windline-subagent-"));
   const home = tmp.path;
   const plugins = join(home, "plugins");
@@ -23,6 +23,7 @@ test.each(["busy", "idle", "stop"])("subagent completion with parent state %s", 
   const input = { ...selection, prompt: "Check the parser.", title: "Parser review" };
   const spawned = Promise.withResolvers<ToolResult>();
   const started = Promise.withResolvers<InferenceRunRequest>();
+  const stopped = Promise.withResolvers<ToolResult>();
   const listed = Promise.withResolvers<ToolResult>();
   const history = Promise.withResolvers<ToolResult>();
   const finishChild = Promise.withResolvers<void>();
@@ -53,17 +54,25 @@ test.each(["busy", "idle", "stop"])("subagent completion with parent state %s", 
           resumed.resolve(request);
           if (mode === "busy") {
             const sessionId = (await started.promise).handoff!.sessionId;
-            history.resolve(await options!.tools!.call("read", "read_subagent", { sessionId }, options!.signal!));
-            followup.resolve(await options!.tools!.call("call-2", "message_subagent", { sessionId, message }, options!.signal!));
+            history.resolve(await options!.tools!.call("read", "manage_subagent", { action: "read", sessionId }, options!.signal!));
+            followup.resolve(await options!.tools!.call("call-2", "manage_subagent", { action: "message", sessionId, message }, options!.signal!));
           }
           return { reason: "stop", text: "Received." };
         }
         const tools = options?.tools;
         if (!tools?.list().some(t => t.name === "subagent")) throw new Error("Missing subagent tool");
         spawned.resolve(await tools.call("call-1", "subagent", input, options!.signal!));
+        if (mode === "child-stop") {
+          const sessionId = (await started.promise).handoff!.sessionId;
+          followup.resolve(await tools.call("queue", "manage_subagent", {
+            action: "message", sessionId, message: "Queued item",
+          }, options!.signal!));
+          stopped.resolve(await tools.call("stop", "manage_subagent", { action: "stop", sessionId }, options!.signal!));
+          return { reason: "stop", text: "Stopped." };
+        }
         if (mode === "busy") {
           await started.promise;
-          listed.resolve(await tools.call("list", "list_subagents", {}, options!.signal!));
+          listed.resolve(await tools.call("list", "manage_subagent", { action: "list" }, options!.signal!));
         }
         if (mode !== "idle") {
           await new Promise<void>(resolve => {
@@ -142,6 +151,21 @@ test.each(["busy", "idle", "stop"])("subagent completion with parent state %s", 
       expect(JSON.parse(part.text).subagents).toMatchObject([{
         sessionId, title: input.title, model: selection, status: "running", activeRunId: runId,
       }]);
+    }
+    if (mode === "child-stop") {
+      const queued = (await followup.promise).content[0];
+      const receipt = (await stopped.promise).content[0];
+      if (queued?.type !== "text" || receipt?.type !== "text") throw new Error("Missing receipts");
+      expect(JSON.parse(queued.text).queued).toBe(true);
+      expect(JSON.parse(receipt.text)).toEqual({
+        sessionId, cancelledRunId: runId, droppedRunIds: [JSON.parse(queued.text).runId], cancelledSubagentIds: [],
+      });
+      expect(await parentEnded.promise).toBe("completed");
+      expect(await call("getSessionState", sessionId, { delegation })).toMatchObject({
+        lastRun: { status: "cancelled" }, queuedInputs: [],
+      });
+      expect(parentTurns).toBe(1);
+      return;
     }
     if (mode === "stop") {
       await call("interruptSession", parent.id, { delegation });

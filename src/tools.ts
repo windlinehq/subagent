@@ -26,68 +26,56 @@ const spawnSpec: ToolSpec = {
   },
 };
 
-const messageSpec: ToolSpec = {
-  name: "message_subagent",
+const manageSpec: ToolSpec = {
+  name: "manage_subagent",
   provider: "windline-subagent",
-  description: "Send a follow-up to an existing child session. Its answer or failure will interrupt this session automatically.",
+  description: "List this session's children with live status, read a child's saved transcript including tool calls and results, message it, or stop its work and clear its queue. Replies and failures interrupt this session automatically. Stopping preserves history and sends no completion notice.",
   idempotency: "non_idempotent",
   inputSchema: {
     type: "object",
     properties: {
-      sessionId: { ...nonBlank, description: "Child sessionId returned by subagent or list_subagents." },
-      message: { ...nonBlank, description: "Follow-up message for the child." },
+      action: { type: "string", enum: ["list", "read", "message", "stop"] },
+      sessionId: { ...nonBlank, description: "Child ID from subagent or list. Required except for list." },
+      message: { ...nonBlank, description: "Required for message." },
       delivery: {
         type: "string", enum: ["queue", "interrupt"],
-        description: "Queue after current work (default) or interrupt the child's current turn.",
+        description: "Queue the message after current work (default) or interrupt the child's current turn.",
+      },
+      limit: { type: "integer", minimum: 1, maximum: 100, description: "List defaults to 25 children, read to the latest 20 messages." },
+      cursor: { ...nonBlank, description: "List more children using nextCursor." },
+      beforeSeq: { type: "integer", minimum: 1, description: "Read older messages using nextBeforeSeq." },
+      afterSeq: { type: "integer", minimum: 0, description: "Read newer messages using nextAfterSeq or 0 to start at the beginning." },
+    },
+    required: ["action"],
+    additionalProperties: false,
+    if: { properties: { action: { const: "list" } } },
+    then: { propertyNames: { enum: ["action", "cursor", "limit"] } },
+    else: {
+      required: ["sessionId"],
+      if: { properties: { action: { const: "read" } } },
+      then: {
+        propertyNames: { enum: ["action", "sessionId", "limit", "beforeSeq", "afterSeq"] },
+        not: { required: ["beforeSeq", "afterSeq"] },
+      },
+      else: {
+        if: { properties: { action: { const: "message" } } },
+        then: { required: ["message"], propertyNames: { enum: ["action", "sessionId", "message", "delivery"] } },
+        else: { propertyNames: { enum: ["action", "sessionId"] } },
       },
     },
-    required: ["sessionId", "message"],
-    additionalProperties: false,
-  },
-};
-
-const limit = { type: "integer", minimum: 1, maximum: 100 };
-const listSpec: ToolSpec = {
-  name: "list_subagents",
-  provider: "windline-subagent",
-  description: "List this session's subagents, newest first, with live status, session IDs, model and latest run. Pass nextCursor back as cursor for more.",
-  idempotency: "read_only",
-  inputSchema: {
-    type: "object",
-    properties: { cursor: nonBlank, limit: { ...limit, description: "Number of sessions (default 25)." } },
-    additionalProperties: false,
-  },
-};
-
-const readSpec: ToolSpec = {
-  name: "read_subagent",
-  provider: "windline-subagent",
-  description: "Read a child session's status and saved conversation, including tool calls and results. Defaults to the latest messages in chronological order. Use nextBeforeSeq as beforeSeq for older messages, or afterSeq for new messages.",
-  idempotency: "read_only",
-  inputSchema: {
-    type: "object",
-    properties: {
-      sessionId: { ...nonBlank, description: "Child sessionId returned by subagent or list_subagents." },
-      limit: { ...limit, description: "Number of messages (default 20)." },
-      beforeSeq: { type: "integer", minimum: 1, description: "Read messages before this sequence number." },
-      afterSeq: { type: "integer", minimum: 0, description: "Read messages after this sequence number. Use 0 to start at the beginning." },
-    },
-    required: ["sessionId"],
-    not: { required: ["beforeSeq", "afterSeq"] },
-    additionalProperties: false,
   },
 };
 
 type SpawnInput = { prompt: string; title?: string } & Partial<ModelRef>;
-type MessageInput = { sessionId: string; message: string; delivery?: DeliveryMode };
-type ListInput = { limit?: number; cursor?: string };
-type ReadInput = { sessionId: string; limit?: number; beforeSeq?: number; afterSeq?: number };
+type ManageInput =
+  | { action: "list"; limit?: number; cursor?: string }
+  | { action: "read"; sessionId: string; limit?: number; beforeSeq?: number; afterSeq?: number }
+  | { action: "message"; sessionId: string; message: string; delivery?: DeliveryMode }
+  | { action: "stop"; sessionId: string };
 const ajv = new Ajv();
 export const catalog = [
   { spec: spawnSpec, validate: ajv.compile<SpawnInput>(spawnSpec.inputSchema) },
-  { spec: messageSpec, validate: ajv.compile<MessageInput>(messageSpec.inputSchema) },
-  { spec: listSpec, validate: ajv.compile<ListInput>(listSpec.inputSchema) },
-  { spec: readSpec, validate: ajv.compile<ReadInput>(readSpec.inputSchema) },
+  { spec: manageSpec, validate: ajv.compile<ManageInput>(manageSpec.inputSchema) },
 ];
 
 export function failure(errorCode: ToolErrorCode, text: string, cancelled = false): ToolResult {
@@ -95,7 +83,7 @@ export function failure(errorCode: ToolErrorCode, text: string, cancelled = fals
 }
 
 export async function execute(
-  ctx: PluginContext, request: ToolInvocationRequest, input: SpawnInput | MessageInput | ListInput | ReadInput, signal: AbortSignal,
+  ctx: PluginContext, request: ToolInvocationRequest, input: SpawnInput | ManageInput, signal: AbortSignal,
 ): Promise<ToolResult & { backgroundJobId?: string }> {
   const { sessionId: parentSessionId, projectId, runId: parentRunId, untrusted } = request;
   if (!parentSessionId || !projectId || !parentRunId) {
@@ -118,12 +106,13 @@ export async function execute(
         content: [{ type: "text" as const, text: JSON.stringify({ sessionId, runId, queued }) }],
       };
     }
-    if ("message" in input) return await send(input.sessionId, input.message, input.delivery ?? "queue");
-    if (!("prompt" in input)) {
-      const method = "sessionId" in input ? "readSubagent" : "listSubagents";
-      const page = await agent.call(method, { ...input, parentSessionId, parentRunId });
+    if ("action" in input) {
+      if (input.action === "message") return await send(input.sessionId, input.message, input.delivery ?? "queue");
+      const { action, ...params } = input;
+      const method = { list: "listSubagents", read: "readSubagent", stop: "stopSubagent" }[action];
+      const result = await agent.call(method, { ...params, parentSessionId, parentRunId });
       signal.throwIfAborted();
-      return { content: [{ type: "text", text: JSON.stringify(page) }] };
+      return { content: [{ type: "text", text: JSON.stringify(result) }] };
     }
 
     const { prompt, title, provider, model, effort, fast } = input;
