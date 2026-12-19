@@ -1,15 +1,16 @@
 # @windline/subagent
 
-`windline-subagent` provides two `tools@1` tools. Use `subagent` to start a child session and `manage_subagent` to list, read, message or stop children.
+`windline-subagent` exposes one `tools@1` tool named `subagent`. Set `action` to `spawn`, `list`, `read`, `message` or `stop`.
 
 Starting or messaging a child immediately returns `sessionId`, `runId` and `queued` as JSON. When the run finishes, Agent sends the child's final text or failure details to the parent as an untrusted internal message. A busy parent stops its current turn and starts a new one with that message. An idle parent wakes up automatically. Cancelled runs and messages sent directly by the user in the child session leave the parent alone.
 
 ## Start a child
 
-Only `prompt` is required. Give the child enough context to work without the parent transcript. For example, to choose a model explicitly, use a provider and model ID from your Windline installation.
+The default action is `spawn`, so a `prompt` alone is enough. Give the child enough context to work without the parent transcript. For example, to choose a model explicitly, use a provider and model ID from your Windline installation.
 
 ```json
 {
+  "action": "spawn",
   "prompt": "Review the parser for missing test cases and list them.",
   "title": "Parser review",
   "provider": "windline-codex",
@@ -25,7 +26,7 @@ Agent supplies the parent session, active run and project. The child has the sam
 
 ## Manage children
 
-Call `manage_subagent` with an `action`. All actions except `list` require a child `sessionId` from the spawn result or list.
+Use the same `subagent` tool for each action. For `read`, `message` and `stop`, pass the child `sessionId` returned by `spawn` or `list`.
 
 ### Message a child
 
@@ -84,7 +85,9 @@ bun ../core/bin/windline.ts permission grant windline-subagent-service \
   agent.subagents.spawn inference.models.read inference.run
 ```
 
-Agent uses the existing `agent.subagents.spawn` grant for management and verifies the active parent run. If you enable harness-native tools, review whether the account also needs `inference.native_tools.use`. If Agent uses an `exposedTools` allowlist, include `windline-subagent/subagent` and `windline-subagent/manage_subagent`. The latter replaces `message_subagent`, `list_subagents` and `read_subagent`. All four actions share the same tool exposure and approval settings, including the ability to stop work. Restart Windline to load the plugin.
+Agent uses the existing `agent.subagents.spawn` grant for management and verifies the active parent run. If you enable harness-native tools, review whether the account also needs `inference.native_tools.use`.
+
+If Agent uses an `exposedTools` allowlist, include only `windline-subagent/subagent` for this provider. When upgrading, remove `windline-subagent/manage_subagent` and review existing approvals for `subagent`. They now cover all five actions, including reading and stopping children. Restart Windline to load the plugin.
 
 ## Development
 

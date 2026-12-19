@@ -1,6 +1,6 @@
 import { TOOLS_EDITABLE_FIELDS } from "@windline/sdk";
-import type { PluginContext, PluginDefinition, ToolRunRecord, ToolSpec, ToolsScopeProvider } from "@windline/sdk";
-import { catalog, execute, failure } from "./tools";
+import type { PluginContext, PluginDefinition, ToolRunRecord, ToolsScopeProvider } from "@windline/sdk";
+import { execute, failure, spec, validate } from "./tools";
 
 let ctx: PluginContext;
 const runs = new Map<string, ToolRunRecord>();
@@ -11,9 +11,8 @@ function allowed(caller: string, run: ToolRunRecord, permission: string) {
   return caller === run.caller || ctx.permissions.check({ principal: caller, permission }).allowed;
 }
 
-function describe(spec: ToolSpec) {
+function describe() {
   const tool = structuredClone(spec);
-  if (tool.name !== "subagent") return tool;
   const providers = ctx.scopes.providers("inference@1");
   if (providers.length) tool.description += ` Installed providers: ${providers.join(", ")}.`;
   return tool;
@@ -22,14 +21,12 @@ function describe(spec: ToolSpec) {
 const tools: ToolsScopeProvider = {
   listTools(_, filter) {
     if (filter?.tags?.length) return [];
-    return catalog.filter(({ spec }) =>
-      (!filter?.prefix || spec.name.startsWith(filter.prefix)) &&
-      (!filter?.names || filter.names.includes(spec.name))
-    ).map(({ spec }) => describe(spec));
+    if (filter?.prefix && !spec.name.startsWith(filter.prefix)) return [];
+    if (filter?.names && !filter.names.includes(spec.name)) return [];
+    return [describe()];
   },
   getTool(_, name) {
-    const tool = catalog.find(t => t.spec.name === name);
-    return tool ? describe(tool.spec) : null;
+    return name === spec.name ? describe() : null;
   },
 
   async invokeTool({ caller }, request) {
@@ -42,11 +39,10 @@ const tools: ToolsScopeProvider = {
       return failure("TOOL_INVALID_INPUT", "Missing call ID.");
     }
     const { callId, name, input, sessionId, runId, ownerUserId, timeoutMs } = request;
-    const tool = catalog.find(t => t.spec.name === name);
-    if (!tool) return failure("TOOL_NOT_FOUND", "Unknown tool.");
+    if (name !== spec.name) return failure("TOOL_NOT_FOUND", "Unknown tool.");
     if (runs.has(callId)) return failure("TOOL_INVALID_INPUT", "Call ID already used.");
-    if (!tool.validate(input)) {
-      const error = tool.validate.errors?.[0];
+    if (!validate(input)) {
+      const error = validate.errors?.[0];
       return failure("TOOL_INVALID_INPUT", `Invalid ${name} input${error?.instancePath}: ${error?.message}.`);
     }
     if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647)) {

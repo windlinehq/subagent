@@ -20,7 +20,7 @@ test.each(["busy", "idle", "stop", "child-stop"])("subagent lifecycle %s", async
   }));
 
   const selection = { provider: "fixture", model: "worker", effort: "high", fast: true };
-  const input = { ...selection, prompt: "Check the parser.", title: "Parser review" };
+  const input = { action: "spawn", ...selection, prompt: "Check the parser.", title: "Parser review" };
   const spawned = Promise.withResolvers<ToolResult>();
   const started = Promise.withResolvers<InferenceRunRequest>();
   const stopped = Promise.withResolvers<ToolResult>();
@@ -54,8 +54,8 @@ test.each(["busy", "idle", "stop", "child-stop"])("subagent lifecycle %s", async
           resumed.resolve(request);
           if (mode === "busy") {
             const sessionId = (await started.promise).handoff!.sessionId;
-            history.resolve(await options!.tools!.call("read", "manage_subagent", { action: "read", sessionId }, options!.signal!));
-            followup.resolve(await options!.tools!.call("call-2", "manage_subagent", { action: "message", sessionId, message }, options!.signal!));
+            history.resolve(await options!.tools!.call("read", "subagent", { action: "read", sessionId }, options!.signal!));
+            followup.resolve(await options!.tools!.call("call-2", "subagent", { action: "message", sessionId, message }, options!.signal!));
           }
           return { reason: "stop", text: "Received." };
         }
@@ -64,15 +64,15 @@ test.each(["busy", "idle", "stop", "child-stop"])("subagent lifecycle %s", async
         spawned.resolve(await tools.call("call-1", "subagent", input, options!.signal!));
         if (mode === "child-stop") {
           const sessionId = (await started.promise).handoff!.sessionId;
-          followup.resolve(await tools.call("queue", "manage_subagent", {
+          followup.resolve(await tools.call("queue", "subagent", {
             action: "message", sessionId, message: "Queued item",
           }, options!.signal!));
-          stopped.resolve(await tools.call("stop", "manage_subagent", { action: "stop", sessionId }, options!.signal!));
+          stopped.resolve(await tools.call("stop", "subagent", { action: "stop", sessionId }, options!.signal!));
           return { reason: "stop", text: "Stopped." };
         }
         if (mode === "busy") {
           await started.promise;
-          listed.resolve(await tools.call("list", "manage_subagent", { action: "list" }, options!.signal!));
+          listed.resolve(await tools.call("list", "subagent", { action: "list" }, options!.signal!));
         }
         if (mode !== "idle") {
           await new Promise<void>(resolve => {
