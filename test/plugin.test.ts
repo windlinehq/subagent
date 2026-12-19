@@ -1,0 +1,104 @@
+import { afterEach, expect, test } from "bun:test";
+import type { PluginContext, ToolInvocationRequest } from "@windline/sdk";
+import plugin from "../src";
+
+const tools = plugin.scopes["tools@1"];
+const agent = { caller: "plugin:test-agent" };
+const other = { caller: "plugin:other" };
+const model = { provider: "test-provider", model: "worker" };
+const request: ToolInvocationRequest = {
+  name: "subagent", callId: "call", input: { prompt: "Do the task" },
+  sessionId: "parent", projectId: "project", runId: "turn",
+};
+
+function setup(overrides: Record<string, () => unknown> = {}) {
+  const calls: unknown[] = [];
+  const methods: Record<string, () => unknown> = {
+    listModels: () => [{ provider: model.provider, id: model.model, efforts: ["low"] }],
+    createSession: () => ({ id: "child" }),
+    sendMessage: () => ({ runId: "child-turn", queued: false }),
+    ...overrides,
+  };
+  plugin.init({
+    name: "windline-subagent",
+    permissions: { check: () => ({ allowed: false }) },
+    scopes: { providers: (ref: string) => ref === "agent@1" ? ["test-agent"] : [model.provider] },
+    scope: () => ({
+      async call(method: string, input: unknown) {
+        calls.push([method, input]);
+        return methods[method]!();
+      },
+    }),
+  } as unknown as PluginContext);
+  return calls;
+}
+
+afterEach(() => plugin.unload());
+
+test("lists one non-idempotent tool and the installed providers", async () => {
+  setup();
+  const spec = await tools.getTool(agent, "subagent");
+  expect(spec).toMatchObject({ provider: "windline-subagent", idempotency: "non_idempotent" });
+  expect(spec?.description).toContain(model.provider);
+  expect(await tools.listTools(agent, { prefix: "sub" })).toEqual([spec!]);
+  expect(await tools.listTools(agent, { names: ["other"] })).toEqual([]);
+  expect(await tools.getTool(agent, "other")).toBeNull();
+});
+
+test("uses project defaults and preserves untrusted input without forwarding user credentials", async () => {
+  const calls = setup();
+  const result = await tools.invokeTool(agent, { ...request, untrusted: true, ownerUserId: "owner" });
+  expect(result.isError).toBeUndefined();
+  expect(calls).toEqual([
+    ["createSession", { projectId: "project", parentSessionId: "parent", parentRunId: "turn" }],
+    ["sendMessage", {
+      sessionId: "child", parentRunId: "turn", untrusted: true, parts: [{ type: "text", text: "Do the task" }],
+    }],
+  ]);
+  expect((await tools.invokeTool(agent, request)).errorCode).toBe("TOOL_INVALID_INPUT");
+  expect(calls).toHaveLength(2);
+  expect(await tools.getToolRun(other, request.callId)).toBeNull();
+  expect(await tools.listToolRuns(other)).toEqual([]);
+  expect(await tools.listToolRuns(agent, { runId: "turn", status: "completed" })).toHaveLength(1);
+});
+
+test("rejects forged calls and missing parent context before dispatch", async () => {
+  const calls = setup();
+  expect((await tools.invokeTool(other, request)).errorCode).toBe("TOOL_PERMISSION_DENIED");
+  expect((await tools.invokeTool(agent, { ...request, delegation: "proof" })).errorCode).toBe("TOOL_PERMISSION_DENIED");
+  expect((await tools.invokeTool(agent, { ...request, runId: undefined })).errorCode).toBe("TOOL_INVALID_INPUT");
+  expect(calls).toEqual([]);
+});
+
+test("bad inputs and unsupported settings never create a session", async () => {
+  const calls = setup();
+  const cases = [
+    {}, { prompt: " " }, { prompt: "x", parentSessionId: "other" }, { prompt: "x", title: " " },
+    { prompt: "x", model: "worker" }, { prompt: "x", provider: "test-provider" }, { prompt: "x", fast: true },
+    { prompt: "x", ...model, model: "unknown" }, { prompt: "x", ...model, effort: "max" },
+    { prompt: "x", ...model, fast: true },
+  ];
+  for (const [index, input] of cases.entries()) {
+    const result = await tools.invokeTool(agent, { ...request, callId: String(index), input });
+    expect(result.errorCode).toBe("TOOL_INVALID_INPUT");
+  }
+  expect(calls).toEqual(Array(3).fill(["listModels", { provider: model.provider }]));
+});
+
+test("preserves explicit fast false and reports the child ID if kickoff fails", async () => {
+  const calls = setup({ sendMessage() { throw new Error("Parent stopped"); } });
+  const result = await tools.invokeTool(agent, { ...request, input: { prompt: "x", ...model, fast: false } });
+  expect(calls[1]).toMatchObject(["createSession", { model: { ...model, fast: false } }]);
+  expect(result.errorCode).toBe("TOOL_EXECUTION_ERROR");
+  expect(result.content[0]).toMatchObject({ text: expect.stringContaining("session child") });
+});
+
+test("only the caller can cancel a pending model lookup without a management grant", async () => {
+  const calls = setup({ listModels: () => new Promise(() => {}) });
+  const pending = tools.invokeTool(agent, { ...request, input: { prompt: "x", ...model } });
+  expect(await tools.cancelToolRun(other, request.callId)).toBe(false);
+  expect(await tools.cancelToolRun(agent, request.callId)).toBe(true);
+  expect(await pending).toMatchObject({ errorCode: "TOOL_ABORTED", cancelled: true });
+  expect(await tools.getToolRun(agent, request.callId)).toMatchObject({ status: "aborted" });
+  expect(calls).toHaveLength(1);
+});

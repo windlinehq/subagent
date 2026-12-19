@@ -1,0 +1,8 @@
+{
+  "name": "windline-subagent",
+  "shortname": "subagent",
+  "entry": "src/index.ts",
+  "provides": ["tools@1"],
+  "require": ["agent@1"],
+  "permissions": ["agent.subagents.spawn", "inference.models.read", "inference.run"]
+}
