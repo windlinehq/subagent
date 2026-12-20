@@ -50,10 +50,18 @@ const tools: ToolsScopeProvider = {
     }
 
     const controller = new AbortController();
+    let timeoutController: AbortController | undefined;
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
     const signals = [controller.signal];
     if (request.signal) signals.push(request.signal);
-    if (timeoutMs) signals.push(AbortSignal.timeout(timeoutMs));
-    const signal = AbortSignal.any(signals);
+    if (timeoutMs) {
+      timeoutController = new AbortController();
+      timeoutId = setTimeout(() => {
+        timeoutController!.abort(new DOMException("The operation timed out.", "TimeoutError"));
+      }, timeoutMs);
+      signals.push(timeoutController.signal);
+    }
+    const signal = signals.length === 1 ? controller.signal : AbortSignal.any(signals);
     const now = new Date().toISOString();
     const run: ToolRunRecord = {
       callId, caller, provider: ctx.name, toolName: name, sessionId, runId, ownerUserId,
@@ -62,7 +70,12 @@ const tools: ToolsScopeProvider = {
     };
     runs.set(callId, run);
     active.set(callId, controller);
-    const result = await execute(ctx, request, input, signal);
+    let result: Awaited<ReturnType<typeof execute>>;
+    try {
+      result = await execute(ctx, request, input, signal);
+    } finally {
+      if (timeoutId !== undefined) clearTimeout(timeoutId);
+    }
     if (active.get(callId) !== controller) return result; // Unloaded during the call.
     active.delete(callId);
     run.result = structuredClone(result);
@@ -85,13 +98,26 @@ const tools: ToolsScopeProvider = {
     return run && allowed(caller, run, "tools.runs.read") ? structuredClone(run) : null;
   },
   listToolRuns({ caller }, filter) {
-    return structuredClone([...runs.values()].reverse().filter(run =>
-      allowed(caller, run, "tools.runs.read") &&
-      (!filter?.sessionId || run.sessionId === filter.sessionId) &&
-      (!filter?.runId || run.runId === filter.runId) &&
-      (!filter?.toolName || run.toolName === filter.toolName) &&
-      (!filter?.status || run.status === filter.status)
-    ).slice(0, Math.max(0, filter?.limit ?? 100)));
+    const limit = Math.max(0, filter?.limit ?? 100);
+    if (limit === 0 || runs.size === 0) return [];
+    const values = [...runs.values()];
+    const result: ToolRunRecord[] = [];
+    let hasReadPerm: boolean | undefined;
+    for (let i = values.length - 1; i >= 0 && result.length < limit; i--) {
+      const run = values[i]!;
+      if (filter?.sessionId && run.sessionId !== filter.sessionId) continue;
+      if (filter?.runId && run.runId !== filter.runId) continue;
+      if (filter?.toolName && run.toolName !== filter.toolName) continue;
+      if (filter?.status && run.status !== filter.status) continue;
+      if (caller !== run.caller) {
+        if (hasReadPerm === undefined) {
+          hasReadPerm = ctx.permissions.check({ principal: caller, permission: "tools.runs.read" }).allowed;
+        }
+        if (!hasReadPerm) continue;
+      }
+      result.push(structuredClone(run));
+    }
+    return result;
   },
 };
 
